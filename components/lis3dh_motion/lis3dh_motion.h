@@ -211,6 +211,7 @@ class LIS3DHMotionComponent : public PollingComponent, public i2c::I2CDevice {
   bool face_down_enabled_{false};
   float face_down_threshold_{-0.75f};
   uint32_t last_face_poll_{0};
+  bool seen_face_up_{false};
   bool is_face_down_{false};
   uint8_t face_debounce_count_{0};
   CallbackManager<void()> face_down_callbacks_;

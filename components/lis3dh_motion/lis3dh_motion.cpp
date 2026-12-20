@@ -287,30 +287,39 @@ void LIS3DHMotionComponent::loop() {
     }
   }
 
-  // Poll Z-axis orientation every 250ms when face-down/up callbacks are registered
+  // Poll Z-axis orientation every 250ms when face-down/up callbacks are registered.
+  // Require seeing face-up first so a remote booting on a table (or with an
+  // inverted PCB Z-axis) never falsely triggers face-down on boot.
   if (this->face_down_enabled_ && now - this->last_face_poll_ >= 250) {
     this->last_face_poll_ = now;
     uint8_t raw_z[2];
     if (this->read_bytes(REG_OUT_Z_L | 0x80, raw_z, 2)) {
       const float z_g = detail::decode_accel_raw(raw_z[0], raw_z[1]) * this->accel_g_per_digit_;
-      const float hysteresis_up = this->face_down_threshold_ + 0.30f;
+      const bool neg = this->face_down_threshold_ < 0.0f;
+      const bool is_down_now = neg ? (z_g <= this->face_down_threshold_)
+                                   : (z_g >= this->face_down_threshold_);
+      const bool is_up_now = neg ? (z_g >= this->face_down_threshold_ + 0.30f)
+                                 : (z_g <= this->face_down_threshold_ - 0.30f);
+      if (is_up_now) {
+        this->seen_face_up_ = true;
+      }
       if (!this->is_face_down_) {
-        if (z_g <= this->face_down_threshold_) {
+        if (this->seen_face_up_ && is_down_now) {
           if (++this->face_debounce_count_ >= 2) {
             this->is_face_down_ = true;
             this->face_debounce_count_ = 0;
-            ESP_LOGD(TAG, "Face-down detected (z=%.2fg)", z_g);
+            ESP_LOGI(TAG, "Face-down detected (z=%.2fg)", z_g);
             this->face_down_callbacks_.call();
           }
         } else {
           this->face_debounce_count_ = 0;
         }
       } else {
-        if (z_g >= hysteresis_up) {
+        if (is_up_now) {
           if (++this->face_debounce_count_ >= 2) {
             this->is_face_down_ = false;
             this->face_debounce_count_ = 0;
-            ESP_LOGD(TAG, "Face-up detected (z=%.2fg)", z_g);
+            ESP_LOGI(TAG, "Face-up detected (z=%.2fg)", z_g);
             this->face_up_callbacks_.call();
           }
         } else {

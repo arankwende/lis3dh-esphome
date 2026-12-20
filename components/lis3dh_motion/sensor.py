@@ -85,7 +85,7 @@ CONFIG_SCHEMA = (
             ),
             cv.Optional(CONF_INTERRUPT_ACTIVE_LOW, default=False): cv.boolean,
             cv.Optional(CONF_DOUBLE_TAP_THRESHOLD, default=40): cv.int_range(min=1, max=127),
-            cv.Optional(CONF_FACE_DOWN_THRESHOLD, default=-0.75): cv.float_range(min=-1.5, max=-0.2),
+            cv.Optional(CONF_FACE_DOWN_THRESHOLD, default=-0.75): cv.float_range(min=-1.5, max=1.5),
             cv.Optional(CONF_ON_DOUBLE_TAP): automation.validate_automation(
                 {cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(DoubleTapTrigger)}
             ),
