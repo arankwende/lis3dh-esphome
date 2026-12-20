@@ -429,10 +429,12 @@ void LIS3DHMotionComponent::dump_config() {
   ESP_LOGCONFIG(TAG, "  Motion threshold: %u (~%umg)", this->threshold_, this->threshold_ * mg);
   ESP_LOGCONFIG(TAG, "  Motion duration: %u ODR cycles", this->duration_);
   ESP_LOGCONFIG(TAG, "  INT1 polarity: active-%s", this->interrupt_active_low_ ? "low" : "high");
-  if (this->double_tap_enabled_)
+  if (this->double_tap_enabled_) {
     ESP_LOGCONFIG(TAG, "  Double-tap: enabled (ths=%u)", this->double_tap_threshold_);
-  if (this->face_down_enabled_)
+  }
+  if (this->face_down_enabled_) {
     ESP_LOGCONFIG(TAG, "  Face-down: enabled (threshold=%.2fg)", this->face_down_threshold_);
+  }
   LOG_SENSOR("  ", "Acceleration X", this->accel_x_sensor_);
   LOG_SENSOR("  ", "Acceleration Y", this->accel_y_sensor_);
   LOG_SENSOR("  ", "Acceleration Z", this->accel_z_sensor_);
