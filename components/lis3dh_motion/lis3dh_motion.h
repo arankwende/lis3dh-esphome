@@ -2,6 +2,7 @@
 
 #include "esphome/core/automation.h"
 #include "esphome/core/component.h"
+#include "esphome/core/helpers.h"
 #ifdef USE_BINARY_SENSOR
 #include "esphome/components/binary_sensor/binary_sensor.h"
 #endif
@@ -21,18 +22,26 @@ static const uint8_t REG_CTRL5        = 0x24;
 static const uint8_t REG_CTRL6        = 0x25;
 static const uint8_t REG_REFERENCE    = 0x26;
 static const uint8_t REG_OUT_X_L      = 0x28;
+static const uint8_t REG_OUT_Z_L      = 0x2C;
 static const uint8_t REG_OUT_ADC3_L   = 0x0C;
 static const uint8_t REG_FIFO_CTRL    = 0x2E;
 static const uint8_t REG_INT1_CFG     = 0x30;
 static const uint8_t REG_INT1_SRC     = 0x31;
 static const uint8_t REG_INT1_THS     = 0x32;
 static const uint8_t REG_INT1_DUR     = 0x33;
+static const uint8_t REG_CLICK_CFG    = 0x38;
+static const uint8_t REG_CLICK_SRC    = 0x39;
+static const uint8_t REG_CLICK_THS    = 0x3A;
+static const uint8_t REG_TIME_LIMIT   = 0x3B;
+static const uint8_t REG_TIME_LATENCY = 0x3C;
+static const uint8_t REG_TIME_WINDOW  = 0x3D;
 
 static const uint8_t LIS3DH_CHIP_ID   = 0x33;
 
-// --- Register bit flags (named so setup() reads without a hex decoder) ---
+// --- Register bit flags ---
 static const uint8_t CTRL1_XYZ_EN         = 0x07;  // Xen | Yen | Zen
 static const uint8_t CTRL2_HPIS1          = 0x01;  // high-pass filter enabled for INT1
+static const uint8_t CTRL2_HPCLICK        = 0x04;  // high-pass filter enabled for CLICK
 static const uint8_t CTRL3_I1_AOI1        = 0x40;  // route AOI1 event to INT1 pin
 static const uint8_t CTRL4_BDU            = 0x80;  // block data update
 static const uint8_t CTRL4_HR             = 0x08;  // high-resolution (12-bit) mode
@@ -43,12 +52,15 @@ static const uint8_t TEMP_CFG_ADC_TEMP_EN = 0xC0;  // ADC_EN | TEMP_EN
 
 // INT1_CFG for direction-independent wake-on-motion: OR combination of the
 // HIGH events on all three axes (ZHIE | YHIE | XHIE), per ST AN3308.
-// The comparison is on |a|, so high events already cover both directions.
-// Do NOT enable the LOW events (XLIE/YLIE/ZLIE): they fire when |a| is
-// *below* the threshold, which with the high-pass filter is true whenever
-// the device is at rest, so INT1 would be asserted permanently.
 static const uint8_t INT1_CFG_MOTION  = 0x2A;
 static const uint8_t INT1_SRC_IA      = 0x40;
+
+// Hardware double-click (Z-axis double tap, latched in CLICK_SRC until read)
+static const uint8_t CLICK_CFG_DOUBLE_Z = 0x20;  // ZD
+static const uint8_t CLICK_THS_LIR      = 0x80;  // latch CLICK_SRC
+static const uint8_t CLICK_SRC_IA       = 0x40;
+static const uint8_t CLICK_SRC_DCLICK   = 0x20;
+
 static const float GRAVITY_EARTH      = 9.80665f;
 
 // Full-scale range. Values match the CTRL_REG4 FS[1:0] field (bits 5:4).
@@ -86,6 +98,23 @@ constexpr uint8_t accel_mg_per_digit(LIS3DHRange range) {
   }
 }
 
+constexpr uint16_t odr_hz(LIS3DHDataRate rate) {
+  switch (rate) {
+    case LIS3DH_ODR_1HZ:   return 1;
+    case LIS3DH_ODR_10HZ:  return 10;
+    case LIS3DH_ODR_25HZ:  return 25;
+    case LIS3DH_ODR_50HZ:  return 50;
+    case LIS3DH_ODR_100HZ: return 100;
+    case LIS3DH_ODR_200HZ: return 200;
+    case LIS3DH_ODR_400HZ: return 400;
+    default:               return 10;
+  }
+}
+
+constexpr uint32_t odr_settle_ms(LIS3DHDataRate rate) {
+  return (1000u / odr_hz(rate)) + 10u;
+}
+
 constexpr int16_t decode_accel_raw(uint8_t low, uint8_t high) {
   return static_cast<int16_t>((static_cast<uint16_t>(high) << 8) | low) >> 4;
 }
@@ -120,18 +149,35 @@ class LIS3DHMotionComponent : public PollingComponent, public i2c::I2CDevice {
   void set_range(LIS3DHRange range) { range_ = range; }
   void set_data_rate(LIS3DHDataRate data_rate) { data_rate_ = data_rate; }
   void set_interrupt_active_low(bool active_low) { interrupt_active_low_ = active_low; }
+  void set_double_tap_threshold(uint8_t ths) { double_tap_threshold_ = ths; }
+  void set_face_down_threshold(float g) { face_down_threshold_ = g; }
+
+  void add_on_double_tap_callback(std::function<void()> &&cb) {
+    this->double_tap_enabled_ = true;
+    this->double_tap_callbacks_.add(std::move(cb));
+  }
+  void add_on_face_down_callback(std::function<void()> &&cb) {
+    this->face_down_enabled_ = true;
+    this->face_down_callbacks_.add(std::move(cb));
+  }
+  void add_on_face_up_callback(std::function<void()> &&cb) {
+    this->face_down_enabled_ = true;
+    this->face_up_callbacks_.add(std::move(cb));
+  }
 
   /// Clear the latched INT1 interrupt so it can trigger again.
   void clear_interrupt();
-  /// Stop generating motion interrupts on INT1 (e.g. before a deep sleep
-  /// that should only wake on a key press). Re-armed by enable_motion_interrupt()
-  /// or automatically on the next boot via setup().
+  /// Stop generating motion interrupts on INT1.
   void disable_motion_interrupt();
-  /// Re-arm motion interrupt generation on INT1.
+  /// Re-arm motion interrupt generation on INT1 (re-baselines HPF & waits one ODR).
   void enable_motion_interrupt();
+  /// Update threshold and duration registers at runtime (re-arming if enabled).
+  void configure_motion(uint8_t threshold, uint8_t duration);
 
  protected:
   bool reset_();
+  bool already_configured_();
+  bool configure_double_tap_();
   /// Write INT1 threshold/duration/config. Returns false if any write failed.
   bool arm_motion_interrupt_();
   /// mg per LSB of INT1_THS for the configured full-scale range.
@@ -143,8 +189,8 @@ class LIS3DHMotionComponent : public PollingComponent, public i2c::I2CDevice {
   sensor::Sensor *temperature_sensor_{nullptr};
 #ifdef USE_BINARY_SENSOR
   binary_sensor::BinarySensor *motion_binary_sensor_{nullptr};
-  // Throttle for the INT1_SRC poll in loop() (ms).
   uint32_t last_int_poll_{0};
+  bool int_poll_warned_{false};
 #endif
 
   uint8_t threshold_{16};
@@ -152,8 +198,23 @@ class LIS3DHMotionComponent : public PollingComponent, public i2c::I2CDevice {
   LIS3DHRange range_{LIS3DH_RANGE_2G};
   LIS3DHDataRate data_rate_{LIS3DH_ODR_10HZ};
   bool interrupt_active_low_{false};
-  // m/s² per digit for the configured range; computed in setup().
   float accel_scale_{GRAVITY_EARTH * 0.001f};
+  float accel_g_per_digit_{0.001f};
+
+  // Hardware double-tap (CLICK engine)
+  bool double_tap_enabled_{false};
+  uint8_t double_tap_threshold_{40};
+  uint32_t last_click_poll_{0};
+  CallbackManager<void()> double_tap_callbacks_;
+
+  // Face-down orientation detection
+  bool face_down_enabled_{false};
+  float face_down_threshold_{-0.75f};
+  uint32_t last_face_poll_{0};
+  bool is_face_down_{false};
+  uint8_t face_debounce_count_{0};
+  CallbackManager<void()> face_down_callbacks_;
+  CallbackManager<void()> face_up_callbacks_;
 };
 
 template<typename... Ts> class ClearInterruptAction : public Action<Ts...> {
@@ -181,6 +242,40 @@ template<typename... Ts> class DisableMotionInterruptAction : public Action<Ts..
 
  protected:
   LIS3DHMotionComponent *parent_;
+};
+
+template<typename... Ts> class ConfigureMotionAction : public Action<Ts...> {
+ public:
+  explicit ConfigureMotionAction(LIS3DHMotionComponent *parent) : parent_(parent) {}
+  TEMPLATABLE_VALUE(uint8_t, threshold)
+  TEMPLATABLE_VALUE(uint8_t, duration)
+  void play(const Ts &...x) override {
+    this->parent_->configure_motion(this->threshold_.value(x...), this->duration_.value(x...));
+  }
+
+ protected:
+  LIS3DHMotionComponent *parent_;
+};
+
+class DoubleTapTrigger : public Trigger<> {
+ public:
+  explicit DoubleTapTrigger(LIS3DHMotionComponent *parent) {
+    parent->add_on_double_tap_callback([this]() { this->trigger(); });
+  }
+};
+
+class FaceDownTrigger : public Trigger<> {
+ public:
+  explicit FaceDownTrigger(LIS3DHMotionComponent *parent) {
+    parent->add_on_face_down_callback([this]() { this->trigger(); });
+  }
+};
+
+class FaceUpTrigger : public Trigger<> {
+ public:
+  explicit FaceUpTrigger(LIS3DHMotionComponent *parent) {
+    parent->add_on_face_up_callback([this]() { this->trigger(); });
+  }
 };
 
 }  // namespace esphome::lis3dh_motion
