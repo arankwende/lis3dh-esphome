@@ -276,8 +276,8 @@ void LIS3DHMotionComponent::loop() {
   }
 #endif
 
-  // Poll latched hardware double-tap register (CLICK_SRC) every 100ms when enabled
-  if (this->double_tap_enabled_ && now - this->last_click_poll_ >= 100) {
+  // Poll latched hardware double-tap register (CLICK_SRC) every 200ms when enabled
+  if (this->double_tap_enabled_ && now - this->last_click_poll_ >= 200) {
     this->last_click_poll_ = now;
     uint8_t click_src = 0;
     if (this->read_byte(REG_CLICK_SRC, &click_src) &&
@@ -377,6 +377,8 @@ void LIS3DHMotionComponent::update() {
 }
 
 void LIS3DHMotionComponent::clear_interrupt() {
+  if (this->is_failed())
+    return;
   uint8_t src;
   if (!this->read_byte(REG_INT1_SRC, &src)) {
     ESP_LOGW(TAG, "Failed to clear INT1 latch");
@@ -384,6 +386,8 @@ void LIS3DHMotionComponent::clear_interrupt() {
 }
 
 void LIS3DHMotionComponent::disable_motion_interrupt() {
+  if (this->is_failed())
+    return;
   if (!this->write_byte(REG_INT1_CFG, 0x00)) {
     ESP_LOGW(TAG, "Failed to disable motion interrupt");
     return;
@@ -393,6 +397,8 @@ void LIS3DHMotionComponent::disable_motion_interrupt() {
 }
 
 void LIS3DHMotionComponent::enable_motion_interrupt() {
+  if (this->is_failed())
+    return;
   // Disarm while re-baselining the HPF at rest, wait one ODR sample period so
   // the HPF settles to ~0mg, then arm and clear any edge latch.
   this->write_byte(REG_INT1_CFG, 0x00);
@@ -411,6 +417,8 @@ void LIS3DHMotionComponent::enable_motion_interrupt() {
 void LIS3DHMotionComponent::configure_motion(uint8_t threshold, uint8_t duration) {
   this->threshold_ = threshold & 0x7F;
   this->duration_ = duration & 0x7F;
+  if (this->is_failed())
+    return;
   if (!this->write_byte(REG_INT1_THS, this->threshold_) ||
       !this->write_byte(REG_INT1_DUR, this->duration_)) {
     ESP_LOGW(TAG, "Failed to update motion threshold/duration");
